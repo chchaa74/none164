@@ -1,6 +1,7 @@
 package io.github.athenaguard;
 
 import android.content.Context;
+import android.util.Log;
 import android.util.Xml;
 
 import org.xmlpull.v1.XmlPullParser;
@@ -9,6 +10,8 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
@@ -17,15 +20,11 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import dalvik.system.BaseDexClassLoader;
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import io.github.libxposed.api.XposedModule;
 
-public class MainHook implements IXposedHookLoadPackage {
+public class MainHook extends XposedModule {
 
-    private static final String TAG = "[AthenaGuard] ";
+    private static final String TAG = "AthenaGuard";
     private static final String TARGET_CLASS = "com.oplus.athena.systemservice.utils.q";
 
     private static final File XML_FILE = new File("/data/oplus/os/config/systemConfigList.xml");
@@ -34,142 +33,187 @@ public class MainHook implements IXposedHookLoadPackage {
     private static final int BLUETOOTH_APP_ID = 1002;
     private static final long RELOAD_CHECK_INTERVAL_MS = 2000L;
 
-    private static final AtomicBoolean INIT_DONE = new AtomicBoolean(false);
-    private static final AtomicBoolean ATHENA_HOOKED = new AtomicBoolean(false);
+    private final AtomicBoolean initDone = new AtomicBoolean(false);
+    private final AtomicBoolean athenaHooked = new AtomicBoolean(false);
 
-    private static volatile Set<String> cachedAllowSet = Collections.emptySet();
-    private static volatile Set<String> cachedDenySet = Collections.emptySet();
-    private static volatile long lastCheckTimeMs = 0L;
-    private static volatile long lastXmlMtime = -2L;
-    private static volatile long lastTxtMtime = -2L;
-    private static final Object RELOAD_LOCK = new Object();
+    private volatile Set<String> cachedAllowSet = Collections.emptySet();
+    private volatile Set<String> cachedDenySet = Collections.emptySet();
+    private volatile long lastCheckTimeMs = 0L;
+    private volatile long lastXmlMtime = -2L;
+    private volatile long lastTxtMtime = -2L;
+    private final Object reloadLock = new Object();
+
+    public MainHook() {
+    }
 
     @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
-        if (!"android".equals(lpparam.packageName)) {
-            return;
+    public void onModuleLoaded(ModuleLoadedParam param) {
+        log(Log.INFO, TAG, "Module loaded in process: " + param.getProcessName());
+    }
+
+    @Override
+    public void onSystemServerStarting(SystemServerStartingParam param) {
+        initInSystemServer(param.getClassLoader());
+    }
+
+    @Override
+    public void onPackageReady(PackageReadyParam param) {
+        if (!initDone.get() && "android".equals(param.getPackageName())) {
+            initInSystemServer(param.getClassLoader());
         }
-        if (!INIT_DONE.compareAndSet(false, true)) {
+    }
+
+    private void initInSystemServer(ClassLoader classLoader) {
+        if (!initDone.compareAndSet(false, true)) {
             return;
         }
 
-        XposedBridge.log(TAG + "Initialized in system_server");
+        log(Log.INFO, TAG, "Initialized in system_server");
         reloadWhitelistIfNeeded(true);
 
-        tryHookAthena(lpparam.classLoader);
-        if (ATHENA_HOOKED.get()) {
+        tryHookAthena(classLoader);
+        if (athenaHooked.get()) {
             return;
         }
 
         try {
-            XposedBridge.hookAllConstructors(BaseDexClassLoader.class, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) {
-                    if (ATHENA_HOOKED.get()) {
-                        return;
+            for (Constructor<?> ctor : BaseDexClassLoader.class.getDeclaredConstructors()) {
+                hook(ctor).intercept(chain -> {
+                    Object result = chain.proceed();
+                    if (!athenaHooked.get()) {
+                        try {
+                            Object self = chain.getThisObject();
+                            if (self instanceof ClassLoader) {
+                                String desc = self.toString();
+                                if (desc != null && desc.contains("Athena")) {
+                                    tryHookAthena((ClassLoader) self);
+                                }
+                            }
+                        } catch (Throwable t) {
+                            log(Log.ERROR, TAG, "Error in BaseDexClassLoader hook: " + t);
+                        }
                     }
-                    Object self = param.thisObject;
-                    if (!(self instanceof ClassLoader)) {
-                        return;
-                    }
-                    String desc = self.toString();
-                    if (desc != null && desc.contains("Athena")) {
-                        tryHookAthena((ClassLoader) self);
-                    }
-                }
-            });
+                    return result;
+                });
+            }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "Failed to hook BaseDexClassLoader: " + t);
+            log(Log.ERROR, TAG, "Failed to hook BaseDexClassLoader: " + t);
         }
     }
 
-    private static void tryHookAthena(ClassLoader classLoader) {
-        if (classLoader == null || ATHENA_HOOKED.get()) {
+    private void tryHookAthena(ClassLoader classLoader) {
+        if (classLoader == null || athenaHooked.get()) {
             return;
         }
-        Class<?> qClass = XposedHelpers.findClassIfExists(TARGET_CLASS, classLoader);
-        if (qClass == null) {
+        Class<?> qClass;
+        try {
+            qClass = Class.forName(TARGET_CLASS, false, classLoader);
+        } catch (Throwable ignored) {
             return;
         }
-        synchronized (ATHENA_HOOKED) {
-            if (ATHENA_HOOKED.get()) {
+
+        synchronized (athenaHooked) {
+            if (athenaHooked.get()) {
                 return;
             }
             try {
+                // 反内联包装方法 q.d / q.b，防止 ART 内联绕过 Hook
+                try {
+                    Method methodD = qClass.getDeclaredMethod(
+                            "d",
+                            int.class, int.class, String.class, int.class, int.class, int.class,
+                            String.class, String.class
+                    );
+                    deoptimize(methodD);
+                } catch (Throwable ignored) {
+                }
+                try {
+                    Method methodB = qClass.getDeclaredMethod(
+                            "b",
+                            Context.class, String.class, int.class, int.class, int.class,
+                            String.class, String.class
+                    );
+                    deoptimize(methodB);
+                } catch (Throwable ignored) {
+                }
+
                 // 1. 拦截 o-kill: q.e(...)
-                XposedHelpers.findAndHookMethod(
-                        qClass, "e",
+                Method methodE = qClass.getDeclaredMethod(
+                        "e",
                         int.class, int.class, String.class, int.class, int.class, int.class,
-                        String.class, String.class, Callable.class, Callable.class,
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                try {
-                                    int uid = (Integer) param.args[1];
-                                    String procName = (String) param.args[2];
-                                    int subReason = (Integer) param.args[5];
-                                    if (isProtected(procName, uid)) {
-                                        XposedBridge.log(TAG + "Blocked o-kill(" + subReason + "): " + procName + " uid=" + uid);
-                                        param.setResult(Boolean.FALSE);
-                                    }
-                                } catch (Throwable t) {
-                                    XposedBridge.log(TAG + "Error in q.e hook: " + t);
-                                }
-                            }
-                        }
+                        String.class, String.class, Callable.class, Callable.class
                 );
+                hook(methodE).intercept(chain -> {
+                    boolean blocked = false;
+                    try {
+                        int uid = (Integer) chain.getArg(1);
+                        String procName = (String) chain.getArg(2);
+                        int subReason = (Integer) chain.getArg(5);
+                        if (isProtected(procName, uid)) {
+                            log(Log.INFO, TAG, "Blocked o-kill(" + subReason + "): " + procName + " uid=" + uid);
+                            blocked = true;
+                        }
+                    } catch (Throwable t) {
+                        log(Log.ERROR, TAG, "Error in q.e hook: " + t);
+                    }
+                    if (blocked) {
+                        return Boolean.FALSE;
+                    }
+                    return chain.proceed();
+                });
 
                 // 2. 拦截 o-stop: q.c(...)
-                XposedHelpers.findAndHookMethod(
-                        qClass, "c",
+                Method methodC = qClass.getDeclaredMethod(
+                        "c",
                         Context.class, String.class, int.class, int.class, int.class,
-                        String.class, String.class, boolean.class,
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                try {
-                                    String pkgName = (String) param.args[1];
-                                    int subReason = (Integer) param.args[4];
-                                    if (isProtected(pkgName, -1)) {
-                                        XposedBridge.log(TAG + "Blocked o-stop(" + subReason + "): " + pkgName);
-                                        param.setResult(null);
-                                    }
-                                } catch (Throwable t) {
-                                    XposedBridge.log(TAG + "Error in q.c hook: " + t);
-                                }
-                            }
-                        }
+                        String.class, String.class, boolean.class
                 );
+                hook(methodC).intercept(chain -> {
+                    boolean blocked = false;
+                    try {
+                        String pkgName = (String) chain.getArg(1);
+                        int subReason = (Integer) chain.getArg(4);
+                        if (isProtected(pkgName, -1)) {
+                            log(Log.INFO, TAG, "Blocked o-stop(" + subReason + "): " + pkgName);
+                            blocked = true;
+                        }
+                    } catch (Throwable t) {
+                        log(Log.ERROR, TAG, "Error in q.c hook: " + t);
+                    }
+                    if (blocked) {
+                        return null;
+                    }
+                    return chain.proceed();
+                });
 
                 // 3. 拦截 setPackageStoppedState: q.p(...)
-                XposedHelpers.findAndHookMethod(
-                        qClass, "p",
-                        String.class, int.class,
-                        new XC_MethodHook() {
-                            @Override
-                            protected void beforeHookedMethod(MethodHookParam param) {
-                                try {
-                                    String pkgName = (String) param.args[0];
-                                    if (isProtected(pkgName, -1)) {
-                                        XposedBridge.log(TAG + "Blocked setStopped: " + pkgName);
-                                        param.setResult(null);
-                                    }
-                                } catch (Throwable t) {
-                                    XposedBridge.log(TAG + "Error in q.p hook: " + t);
-                                }
-                            }
+                Method methodP = qClass.getDeclaredMethod("p", String.class, int.class);
+                hook(methodP).intercept(chain -> {
+                    boolean blocked = false;
+                    try {
+                        String pkgName = (String) chain.getArg(0);
+                        if (isProtected(pkgName, -1)) {
+                            log(Log.INFO, TAG, "Blocked setStopped: " + pkgName);
+                            blocked = true;
                         }
-                );
+                    } catch (Throwable t) {
+                        log(Log.ERROR, TAG, "Error in q.p hook: " + t);
+                    }
+                    if (blocked) {
+                        return null;
+                    }
+                    return chain.proceed();
+                });
 
-                ATHENA_HOOKED.set(true);
-                XposedBridge.log(TAG + "Successfully hooked " + TARGET_CLASS + " (e/c/p)");
+                athenaHooked.set(true);
+                log(Log.INFO, TAG, "Successfully hooked " + TARGET_CLASS + " (e/c/p)");
             } catch (Throwable t) {
-                XposedBridge.log(TAG + "Failed to hook " + TARGET_CLASS + ": " + t);
+                log(Log.ERROR, TAG, "Failed to hook " + TARGET_CLASS + ": " + t);
             }
         }
     }
 
-    private static boolean isProtected(String procOrPkg, int uid) {
+    private boolean isProtected(String procOrPkg, int uid) {
         if (uid >= 0 && (uid % 100000) == BLUETOOTH_APP_ID) {
             return true;
         }
@@ -198,12 +242,12 @@ public class MainHook implements IXposedHookLoadPackage {
         return allow.contains(procOrPkg) || allow.contains(basePkg);
     }
 
-    private static void reloadWhitelistIfNeeded(boolean force) {
+    private void reloadWhitelistIfNeeded(boolean force) {
         long now = System.currentTimeMillis();
         if (!force && (now - lastCheckTimeMs) < RELOAD_CHECK_INTERVAL_MS) {
             return;
         }
-        synchronized (RELOAD_LOCK) {
+        synchronized (reloadLock) {
             now = System.currentTimeMillis();
             if (!force && (now - lastCheckTimeMs) < RELOAD_CHECK_INTERVAL_MS) {
                 return;
@@ -233,13 +277,13 @@ public class MainHook implements IXposedHookLoadPackage {
             lastXmlMtime = xmlMtime;
             lastTxtMtime = txtMtime;
 
-            XposedBridge.log(TAG + "Reloaded whitelist: xml=" + xmlCount
+            log(Log.INFO, TAG, "Reloaded whitelist: xml=" + xmlCount
                     + ", txt=" + txtCount + ", deny=" + newDeny.size()
                     + ", total=" + newAllow.size());
         }
     }
 
-    private static int parseSystemConfigXml(File file, Set<String> out) {
+    private int parseSystemConfigXml(File file, Set<String> out) {
         int count = 0;
         try (FileInputStream fis = new FileInputStream(file)) {
             XmlPullParser parser = Xml.newPullParser();
@@ -258,12 +302,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 event = parser.next();
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "XML parse error: " + t);
+            log(Log.ERROR, TAG, "XML parse error: " + t);
         }
         return count;
     }
 
-    private static int parsePlainTxt(File file, Set<String> allowOut, Set<String> denyOut) {
+    private int parsePlainTxt(File file, Set<String> allowOut, Set<String> denyOut) {
         int count = 0;
         try (BufferedReader br = new BufferedReader(
                 new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
@@ -283,7 +327,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             }
         } catch (Throwable t) {
-            XposedBridge.log(TAG + "TXT parse error: " + t);
+            log(Log.ERROR, TAG, "TXT parse error: " + t);
         }
         return count;
     }
