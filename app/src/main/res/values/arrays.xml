@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 推荐应用声明：仅需系统框架 (system_server) -->
+    <string-array name="xposed_scope">
+        <item>android</item>
+    </string-array>
+</resources>
