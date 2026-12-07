@@ -1,6 +1,8 @@
 package io.github.athenaguard;
 
+import android.app.ActivityManager;
 import android.content.Context;
+import android.os.Process;
 import android.util.Log;
 import android.util.Xml;
 
@@ -15,6 +17,7 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -110,7 +113,6 @@ public class MainHook extends XposedModule {
         try {
             Class<?> amsClass = Class.forName(AMS_CLASS, false, classLoader);
 
-            // 反内联 3 参和 10 参包装重载，确保调用统一落到 11 参方法
             try {
                 Method m3 = amsClass.getDeclaredMethod(
                         "forceStopPackageLocked",
@@ -140,26 +142,29 @@ public class MainHook extends XposedModule {
             );
 
             hook(m11).intercept(chain -> {
-                Object[] newArgs = null;
+                boolean handled = false;
                 try {
                     String pkg = (String) chain.getArg(0);
+                    boolean callerWillRestart = Boolean.TRUE.equals(chain.getArg(2));
                     boolean doit = Boolean.TRUE.equals(chain.getArg(4));
                     boolean evenPersistent = Boolean.TRUE.equals(chain.getArg(5));
-                    if ("com.android.systemui".equals(pkg) && doit && !evenPersistent) {
-                        newArgs = new Object[11];
-                        for (int i = 0; i < 11; i++) {
-                            newArgs[i] = chain.getArg(i);
-                        }
-                        newArgs[5] = Boolean.TRUE;
-                        log(Log.INFO, TAG, "Force-killing persistent com.android.systemui (reason="
-                                + newArgs[9] + ", extra=" + newArgs[10] + ")");
+                    boolean uninstalling = Boolean.TRUE.equals(chain.getArg(6));
+                    if ("com.android.systemui".equals(pkg)
+                            && doit && !evenPersistent && !uninstalling && !callerWillRestart) {
+                        Object ams = chain.getThisObject();
+                        int userId = (Integer) chain.getArg(8);
+                        String reason = String.valueOf(chain.getArg(9));
+                        log(Log.INFO, TAG, "Intercepted forceStop on com.android.systemui (reason="
+                                + reason + "), switching to SIGKILL respawn");
+                        handled = true;
+                        scheduleKillSystemUi(ams, userId);
                     }
                 } catch (Throwable t) {
                     log(Log.ERROR, TAG, "Error in forceStopPackageLocked hook: " + t);
-                    newArgs = null;
+                    handled = false;
                 }
-                if (newArgs != null) {
-                    return chain.proceed(newArgs);
+                if (handled) {
+                    return Boolean.TRUE;
                 }
                 return chain.proceed();
             });
@@ -168,6 +173,52 @@ public class MainHook extends XposedModule {
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to hook forceStopPackageLocked: " + t);
         }
+    }
+
+    private void scheduleKillSystemUi(final Object ams, final int userId) {
+        Thread worker = new Thread(() -> {
+            try {
+                // 等待 forceStopPackageLocked 退出并释放 AMS 锁
+                Thread.sleep(50L);
+
+                // 复位外层 forceStopPackageAsUser 可能刚写入的 stopped 状态
+                int targetUser = userId >= 0 ? userId : 0;
+                try {
+                    Class<?> appGlobals = Class.forName("android.app.AppGlobals");
+                    Object pm = appGlobals.getMethod("getPackageManager").invoke(null);
+                    if (pm != null) {
+                        pm.getClass()
+                                .getMethod("setPackageStoppedState", String.class, boolean.class, int.class)
+                                .invoke(pm, "com.android.systemui", Boolean.FALSE, targetUser);
+                    }
+                } catch (Throwable t) {
+                    log(Log.WARN, TAG, "Failed to reset stopped state for SystemUI: " + t);
+                }
+
+                // 通过 AMS 查询当前 SystemUI PID 并直接 SIGKILL，触发 AMS 正常自动重建
+                Method getProcs = ams.getClass().getMethod("getRunningAppProcesses");
+                @SuppressWarnings("unchecked")
+                List<ActivityManager.RunningAppProcessInfo> procs =
+                        (List<ActivityManager.RunningAppProcessInfo>) getProcs.invoke(ams);
+                int killed = 0;
+                if (procs != null) {
+                    for (ActivityManager.RunningAppProcessInfo info : procs) {
+                        if (info != null && "com.android.systemui".equals(info.processName) && info.pid > 0) {
+                            Process.killProcess(info.pid);
+                            killed++;
+                            log(Log.INFO, TAG, "Killed com.android.systemui pid=" + info.pid + " for auto-restart");
+                        }
+                    }
+                }
+                if (killed == 0) {
+                    log(Log.WARN, TAG, "No running com.android.systemui process found to kill");
+                }
+            } catch (Throwable t) {
+                log(Log.ERROR, TAG, "Failed to respawn com.android.systemui: " + t);
+            }
+        }, "AthenaGuard-RespawnSysUI");
+        worker.setDaemon(true);
+        worker.start();
     }
 
     private void tryHookAthena(ClassLoader classLoader) {
