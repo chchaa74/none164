@@ -15,8 +15,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        with:
-          fetch-tags: true
 
       - name: Setup JDK 17
         uses: actions/setup-java@v4
@@ -48,6 +46,8 @@ jobs:
           SRC_APK=$(ls app/build/outputs/apk/debug/*.apk | head -n 1)
           APK="AthenaGuard-${TAG}.apk"
           cp "$SRC_APK" "$APK"
+          git tag -d "$TAG" >/dev/null 2>&1 || true
+          git fetch --no-tags --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
           NOTES=$(git tag -l --format='%(contents)' "$TAG")
           if [ -z "$NOTES" ]; then
             NOTES="Release ${TAG}"
