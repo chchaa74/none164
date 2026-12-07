@@ -26,6 +26,7 @@ public class MainHook extends XposedModule {
 
     private static final String TAG = "AthenaGuard";
     private static final String TARGET_CLASS = "com.oplus.athena.systemservice.utils.q";
+    private static final String AMS_CLASS = "com.android.server.am.ActivityManagerService";
 
     private static final File XML_FILE = new File("/data/oplus/os/config/systemConfigList.xml");
     private static final File TXT_FILE = new File("/data/oplus/os/config/athena_nokill.txt");
@@ -70,6 +71,7 @@ public class MainHook extends XposedModule {
 
         log(Log.INFO, TAG, "Initialized in system_server");
         reloadWhitelistIfNeeded(true);
+        hookForceStopSystemUi(classLoader);
 
         tryHookAthena(classLoader);
         if (athenaHooked.get()) {
@@ -101,6 +103,73 @@ public class MainHook extends XposedModule {
         }
     }
 
+    private void hookForceStopSystemUi(ClassLoader classLoader) {
+        if (classLoader == null) {
+            return;
+        }
+        try {
+            Class<?> amsClass = Class.forName(AMS_CLASS, false, classLoader);
+
+            // 反内联 3 参和 10 参包装重载，确保调用统一落到 11 参方法
+            try {
+                Method m3 = amsClass.getDeclaredMethod(
+                        "forceStopPackageLocked",
+                        String.class, int.class, String.class
+                );
+                deoptimize(m3);
+            } catch (Throwable ignored) {
+            }
+            try {
+                Method m10 = amsClass.getDeclaredMethod(
+                        "forceStopPackageLocked",
+                        String.class, int.class,
+                        boolean.class, boolean.class, boolean.class,
+                        boolean.class, boolean.class, boolean.class,
+                        int.class, String.class
+                );
+                deoptimize(m10);
+            } catch (Throwable ignored) {
+            }
+
+            Method m11 = amsClass.getDeclaredMethod(
+                    "forceStopPackageLocked",
+                    String.class, int.class,
+                    boolean.class, boolean.class, boolean.class,
+                    boolean.class, boolean.class, boolean.class,
+                    int.class, String.class, int.class
+            );
+
+            hook(m11).intercept(chain -> {
+                Object[] newArgs = null;
+                try {
+                    String pkg = (String) chain.getArg(0);
+                    boolean doit = Boolean.TRUE.equals(chain.getArg(4));
+                    boolean evenPersistent = Boolean.TRUE.equals(chain.getArg(5));
+                    if ("com.android.systemui".equals(pkg) && doit && !evenPersistent) {
+                        newArgs = new Object[11];
+                        for (int i = 0; i < 11; i++) {
+                            newArgs[i] = chain.getArg(i);
+                        }
+                        newArgs[5] = Boolean.TRUE;
+                        log(Log.INFO, TAG, "Force-killing persistent com.android.systemui (reason="
+                                + newArgs[9] + ", extra=" + newArgs[10] + ")");
+                    }
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "Error in forceStopPackageLocked hook: " + t);
+                    newArgs = null;
+                }
+                if (newArgs != null) {
+                    return chain.proceed(newArgs);
+                }
+                return chain.proceed();
+            });
+
+            log(Log.INFO, TAG, "Successfully hooked ActivityManagerService.forceStopPackageLocked (11-arg)");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook forceStopPackageLocked: " + t);
+        }
+    }
+
     private void tryHookAthena(ClassLoader classLoader) {
         if (classLoader == null || athenaHooked.get()) {
             return;
@@ -117,7 +186,6 @@ public class MainHook extends XposedModule {
                 return;
             }
             try {
-                // 反内联包装方法 q.d / q.b，防止 ART 内联绕过 Hook
                 try {
                     Method methodD = qClass.getDeclaredMethod(
                             "d",

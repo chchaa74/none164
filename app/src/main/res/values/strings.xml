@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">AthenaGuard</string>
-    <string name="module_desc">拦截 ColorOS Athena (o-kill/o-stop) 误杀蓝牙、闹钟及双白名单进程（仅需勾选系统框架）</string>
+    <string name="module_desc">拦截 ColorOS Athena (o-kill/o-stop) 误杀白名单进程，并将强行停止系统界面改为真重启</string>
 </resources>
