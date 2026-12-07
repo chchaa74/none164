@@ -2,8 +2,8 @@
 
 自用的 ColorOS LSPosed 模块（Modern Xposed API 101，无界面，静态作用域 `system`），目前只干两件事：
 
-1. **拦 Athena 乱杀**：ColorOS 的 `o-kill(35)`（开机 `boot_clear`）和 `o-kill(4010/4012)` 不认系统自带的白名单，会直接干掉蓝牙和后台常驻工具。模块在 `system_server` 里捕获动态加载的 `Athena.apk`，直接拦截 `com.oplus.athena.systemservice.utils.q` 的 `e`（o-kill）、`c`（o-stop）和 `p`（setPackageStoppedState）。
-2. **强停 SystemUI 真重启**：对 `com.android.systemui` 点「强行停止」时，原生逻辑因为它是 `persistent` 进程只清掉了 `PendingIntent` 却不杀进程，导致息屏显示的 `mHideIntent` 成空壳、息屏倒计时失效。模块 Hook 了 `ActivityManagerService.forceStopPackageLocked`（11 参重载），仅针对 `com.android.systemui` 且 `doit == true` 时把 `evenPersistent` 置为 `true`，让进程直接重建。
+1. **拦 Athena 乱杀**：拦截 ColorOS Athena 的 `o-kill` / `o-stop` / `setPackageStoppedState`，防止蓝牙和后台白名单进程被开机 `boot_clear` 或后台内存清理误杀（例如蓝牙显示开但是里面却显示蓝牙已关闭）。
+2. **强停 SystemUI 真重启**：对 `com.android.systemui` 点「强行停止」时，拦掉原生只清 `PendingIntent` 不杀进程的逻辑，改为直接 `SIGKILL` 触发系统界面自动重建，顺带解决强停后息屏显示倒计时失效的问题（晚上困得不行把手机放床边结果这bi息屏一直亮着结果被迫把手机屏幕对着床垫放。你问为什么当晚不先暂时关掉息屏显示？答案很简单，因为我懒）。
 
 ## 白名单规则
 
@@ -19,7 +19,12 @@
 - 在 LSPosed 日志里搜 `AthenaGuard`，正常情况下能看到两条 Hook 成功记录：
   - `Successfully hooked ActivityManagerService.forceStopPackageLocked (11-arg)`
   - `Successfully hooked com.oplus.athena.systemservice.utils.q (e/c/p)`
-- 实测强停系统界面时屏幕会黑一下回到锁屏，日志里会打 `Force-killing persistent com.android.systemui`。
+- 实测强停系统界面时屏幕会黑一下自动回到锁屏，日志里会打 `Intercepted forceStop on com.android.systemui` 和 `Killed com.android.systemui pid=... for auto-restart`。
+
+## 实现原理
+- **Athena 拦截链路**：ColorOS 15 的 `Athena.apk` 由 `system_server` 在运行期动态加载，不在 `SYSTEMSERVERCLASSPATH` 里，模块启动时直接找类会落空。所以先 Hook `BaseDexClassLoader` 的构造函数，等抓到路径含 `Athena` 的 `ClassLoader` 后，再对 `com.oplus.athena.systemservice.utils.q` 下手：先对包装方法 `d`、`b` 做 `deoptimize` 防止 ART 内联，再拦截 `e`（`o-kill`，命中白名单返回 `false`）、`c`（`o-stop`，返回 `null`）和 `p`（`setPackageStoppedState`，返回 `null`）。
+- **SystemUI 强停重建**：对 `com.android.systemui` 点强行停止会进入 `ActivityManagerService.forceStopPackageLocked`（11 参重载，3 参和 10 参包装方法同样先 `deoptimize`）。因为 SystemUI 是 `persistent` 进程且默认 `evenPersistent=false`，原生流程不会杀进程，只会清掉它注册的 `PendingIntent`——而 `AodUpdateManager` 只在初始化时创建一次 `mHideIntent` 并长期复用，被清空后息屏倒计时就会一直空转不灭屏。
+- **那为什么不直接把 `evenPersistent` 改成 `true`**：实测改完进程确实会死，但 `forceStopPackageLocked` 底层给 `ProcessList.killPackageProcessesLSP` 传的是 `allowRestart=false`，紧接着还会调 `ActiveServices.forceStopPackageLocked` 把 `SystemUIService` 注销掉，结果系统界面仰卧起坐失败、直接卡死锁屏（当场就始了）。现在的做法是在 `doit == true` 且非卸载/非调用方重启时直接拦截返回 `true`，跳过破坏性清理；等 50ms 释放 AMS 锁后，通过 `IPackageManager.setPackageStoppedState` 把 `stopped` 复位为 `false`，再查出 PID 直接 `Process.killProcess`，走异常退出路径让 AMS 自动拉起新进程。
 
 ## 限制
 
