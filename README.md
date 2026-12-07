@@ -25,4 +25,4 @@
 
 - 依赖当前 ROM 里 `Athena.apk` 的混淆类名（`com.oplus.athena.systemservice.utils.q`）以及 `services.jar` 的 11 参 `forceStopPackageLocked` 签名，大版本系统更新后如果 Hook 失败需要重新反编译核对。
 - 只拦 Athena，不拦内核 `lmkd`（真吃满物理内存时仍会按系统优先级回收）。
-- 依赖 GitHub Actions 自动编译 debug 包，每次重编的临时签名不同，更新前先卸载旧版（如果你启用了核心破解等绕过签名校验的模块那当我没说）。
+- 依赖 GitHub Actions 自动编译 debug 包，每次重编的临时签名不同，更新前先卸载旧版（开了核心破解之类的就当我没说）。
