@@ -13,6 +13,7 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
@@ -30,6 +31,8 @@ public class MainHook extends XposedModule {
     private static final String TAG = "AthenaGuard";
     private static final String TARGET_CLASS = "com.oplus.athena.systemservice.utils.q";
     private static final String AMS_CLASS = "com.android.server.am.ActivityManagerService";
+    private static final String BMS_CLASS = "com.android.server.bluetooth.BluetoothManagerService";
+    private static final String OPLUS_BMS_EXT_CLASS = "com.android.server.bluetooth.OplusBluetoothManagerServiceExtImpl";
 
     private static final File XML_FILE = new File("/data/oplus/os/config/systemConfigList.xml");
     private static final File TXT_FILE = new File("/data/oplus/os/config/athena_nokill.txt");
@@ -75,6 +78,7 @@ public class MainHook extends XposedModule {
         log(Log.INFO, TAG, "Initialized in system_server");
         reloadWhitelistIfNeeded(true);
         hookForceStopSystemUi(classLoader);
+        hookBluetoothDeadlockFix(classLoader);
 
         tryHookAthena(classLoader);
         if (athenaHooked.get()) {
@@ -103,6 +107,99 @@ public class MainHook extends XposedModule {
             }
         } catch (Throwable t) {
             log(Log.ERROR, TAG, "Failed to hook BaseDexClassLoader: " + t);
+        }
+    }
+
+    private void hookBluetoothDeadlockFix(ClassLoader classLoader) {
+        if (classLoader == null) {
+            return;
+        }
+
+        // 1. 治本：补齐 recoverBluetoothServiceFromError 漏掉的 oplusHandleUnbind()
+        try {
+            Class<?> bmsClass = Class.forName(BMS_CLASS, false, classLoader);
+            Field adapterField = bmsClass.getDeclaredField("mAdapter");
+            adapterField.setAccessible(true);
+            Field oplusBmsField = bmsClass.getDeclaredField("mOplusBms");
+            oplusBmsField.setAccessible(true);
+
+            try {
+                Class<?> handlerClass = Class.forName(BMS_CLASS + "$BluetoothHandler", false, classLoader);
+                Method handleMsg = handlerClass.getDeclaredMethod("handleMessage", android.os.Message.class);
+                deoptimize(handleMsg);
+            } catch (Throwable ignored) {
+            }
+
+            Method recoverMethod = bmsClass.getDeclaredMethod("recoverBluetoothServiceFromError", boolean.class);
+            hook(recoverMethod).intercept(chain -> {
+                Object res = chain.proceed();
+                try {
+                    Object bms = chain.getThisObject();
+                    if (bms != null && adapterField.get(bms) == null) {
+                        Object oplusBms = oplusBmsField.get(bms);
+                        if (oplusBms != null) {
+                            Method unbind = oplusBms.getClass().getMethod("oplusHandleUnbind");
+                            unbind.invoke(oplusBms);
+                            log(Log.INFO, TAG, "Bluetooth fix: called oplusHandleUnbind() after recoverBluetoothServiceFromError");
+                        }
+                    }
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "Error in recoverBluetoothServiceFromError hook: " + t);
+                }
+                return res;
+            });
+
+            log(Log.INFO, TAG, "Successfully hooked BluetoothManagerService.recoverBluetoothServiceFromError");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook recoverBluetoothServiceFromError: " + t);
+        }
+
+        // 2. 兜底：进入 waitForBluetoothProcesseExit 前纠正陈旧的 mIsBluetoothBinded=true
+        try {
+            Class<?> bmsClass = Class.forName(BMS_CLASS, false, classLoader);
+            Class<?> extClass = Class.forName(OPLUS_BMS_EXT_CLASS, false, classLoader);
+
+            Field bindedField = extClass.getDeclaredField("mIsBluetoothBinded");
+            bindedField.setAccessible(true);
+            Field bmsField = extClass.getDeclaredField("mBms");
+            bmsField.setAccessible(true);
+            Field adapterField = bmsClass.getDeclaredField("mAdapter");
+            adapterField.setAccessible(true);
+            Method isBindingMethod = bmsClass.getDeclaredMethod("isBinding");
+            isBindingMethod.setAccessible(true);
+            Method oplusUnbindMethod = extClass.getDeclaredMethod("oplusHandleUnbind");
+            oplusUnbindMethod.setAccessible(true);
+
+            try {
+                Method handleEnable = bmsClass.getDeclaredMethod("handleEnable", boolean.class);
+                deoptimize(handleEnable);
+            } catch (Throwable ignored) {
+            }
+
+            Method waitExitMethod = extClass.getDeclaredMethod("waitForBluetoothProcesseExit");
+            hook(waitExitMethod).intercept(chain -> {
+                try {
+                    Object ext = chain.getThisObject();
+                    if (ext != null && bindedField.getBoolean(ext)) {
+                        Object bms = bmsField.get(ext);
+                        if (bms != null) {
+                            Object adapter = adapterField.get(bms);
+                            boolean binding = Boolean.TRUE.equals(isBindingMethod.invoke(bms));
+                            if (adapter == null && !binding) {
+                                oplusUnbindMethod.invoke(ext);
+                                log(Log.INFO, TAG, "Bluetooth fix: cleared stale mIsBluetoothBinded=true before waitForBluetoothProcesseExit");
+                            }
+                        }
+                    }
+                } catch (Throwable t) {
+                    log(Log.ERROR, TAG, "Error in waitForBluetoothProcesseExit hook: " + t);
+                }
+                return chain.proceed();
+            });
+
+            log(Log.INFO, TAG, "Successfully hooked OplusBluetoothManagerServiceExtImpl.waitForBluetoothProcesseExit");
+        } catch (Throwable t) {
+            log(Log.ERROR, TAG, "Failed to hook waitForBluetoothProcesseExit: " + t);
         }
     }
 
