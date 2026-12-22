@@ -11,6 +11,7 @@ import org.xmlpull.v1.XmlPullParser;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.IOException;
 import java.io.InputStreamReader;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
@@ -33,6 +34,7 @@ public class MainHook extends XposedModule {
     private static final String AMS_CLASS = "com.android.server.am.ActivityManagerService";
     private static final String BMS_CLASS = "com.android.server.bluetooth.BluetoothManagerService";
     private static final String OPLUS_BMS_EXT_CLASS = "com.android.server.bluetooth.OplusBluetoothManagerServiceExtImpl";
+    private static final String OPLUS_SETTINGS_CLASS = "com.oplus.settings.OplusSettings";
 
     private static final File XML_FILE = new File("/data/oplus/os/config/systemConfigList.xml");
     private static final File TXT_FILE = new File("/data/oplus/os/config/athena_nokill.txt");
@@ -42,6 +44,7 @@ public class MainHook extends XposedModule {
 
     private final AtomicBoolean initDone = new AtomicBoolean(false);
     private final AtomicBoolean athenaHooked = new AtomicBoolean(false);
+    private final AtomicBoolean batteryHooked = new AtomicBoolean(false);
 
     private volatile Set<String> cachedAllowSet = Collections.emptySet();
     private volatile Set<String> cachedDenySet = Collections.emptySet();
@@ -65,9 +68,54 @@ public class MainHook extends XposedModule {
 
     @Override
     public void onPackageReady(PackageReadyParam param) {
-        if (!initDone.get() && "android".equals(param.getPackageName())) {
+        String pkg = param.getPackageName();
+        if (!initDone.get() && "android".equals(pkg)) {
             initInSystemServer(param.getClassLoader());
+        } else if ("com.oplus.battery".equals(pkg)) {
+            hookBatteryStartupWrite(param.getClassLoader());
         }
+    }
+
+    private void hookBatteryStartupWrite(ClassLoader classLoader) {
+        if (classLoader == null || !batteryHooked.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Class<?> settingsClass = Class.forName(OPLUS_SETTINGS_CLASS, false, classLoader);
+            Method writeConfig = settingsClass.getDeclaredMethod(
+                    "writeConfig", Context.class, String.class, int.class
+            );
+            hook(writeConfig).intercept(chain -> {
+                String path = (String) chain.getArg(1);
+                if (isBlockedStartupConfig(path)) {
+                    log(Log.INFO, TAG, "Blocked com.oplus.battery writeConfig: " + path);
+                    throw new IOException("Blocked by AthenaGuard: " + path);
+                }
+                return chain.proceed();
+            });
+            log(Log.INFO, TAG, "Successfully hooked OplusSettings.writeConfig in com.oplus.battery");
+        } catch (Throwable t) {
+            batteryHooked.set(false);
+            log(Log.ERROR, TAG, "Failed to hook OplusSettings.writeConfig: " + t);
+        }
+    }
+
+    private static boolean isBlockedStartupConfig(String path) {
+        if (path == null || path.isEmpty()) {
+            return false;
+        }
+        String name = path;
+        int slash = path.lastIndexOf('/');
+        if (slash >= 0) {
+            name = path.substring(slash + 1);
+        }
+        return "startup_manager.xml".equals(name)
+                || "sys_startup_v3_config_list.xml".equals(name)
+                || "sys_startup_policy_config.xml".equals(name)
+                || "autostart_white_list.txt".equals(name)
+                || "associate_white_list.txt".equals(name)
+                || "autostart_hide_list.txt".equals(name)
+                || "associate_hide_list.txt".equals(name);
     }
 
     private void initInSystemServer(ClassLoader classLoader) {
@@ -275,7 +323,7 @@ public class MainHook extends XposedModule {
     private void scheduleKillSystemUi(final Object ams, final int userId) {
         Thread worker = new Thread(() -> {
             try {
-                // 等待 forceStopPackageLocked 退出并释放 AMS 锁
+                // 等待 forceStopPackageLocked  退出并释放 AMS 锁
                 Thread.sleep(50L);
 
                 // 复位外层 forceStopPackageAsUser 可能刚写入的 stopped 状态
